@@ -105,16 +105,14 @@ impl RedisRelayerLock {
         })
     }
 
-    // TODO: update redis dep
-    #[allow(dependency_on_unit_never_type_fallback)]
     pub async fn unlock(self, redis: &mut Connection) -> Result<(), Error> {
         let cache_key = CacheKey(self.address);
         if let Ok(value) = serde_json::to_vec(&self.nonce) {
-            redis.set_ex(cache_key, value, 60).await?;
+            let _: () = redis.set_ex(cache_key, value, 60).await?;
         }
 
         let lock_key = LockKey::Address(self.address);
-        redis.del(lock_key).await?;
+        let _: usize = redis.del(lock_key).await?;
 
         Ok(())
     }
