@@ -71,19 +71,26 @@ impl AVNUPriceOracle {
     }
 
     pub async fn fetch_token(&self, address: &Felt) -> Result<TokenPrice, Error> {
+        let (price_in_strk, decimals) = self.resolver.resolve_with_price(address, self.price_in_strk(address)).await?;
+        Ok(TokenPrice {
+            address: *address,
+            decimals,
+            price_in_strk,
+        })
+    }
+
+    async fn price_in_strk(&self, address: &Felt) -> Result<Felt, Error> {
         let strk_price = self.fetch_token_by_address(&Token::STRK_ADDRESS).await?;
         if !strk_price.price_in_usd.is_normal() {
             return Err(Error::InvalidPrice(*address));
         }
 
-        let token_price = self.fetch_token_by_address(address).await?;
-        let decimals = self.resolver.resolve_decimals(address).await?;
-
-        Ok(TokenPrice {
-            address: *address,
-            decimals,
-            price_in_strk: normalize_felt(token_price.price_in_usd / strk_price.price_in_usd, 18),
-        })
+        let token_price = if *address == Token::STRK_ADDRESS {
+            strk_price
+        } else {
+            self.fetch_token_by_address(address).await?
+        };
+        Ok(normalize_felt(token_price.price_in_usd / strk_price.price_in_usd, 18))
     }
 
     async fn fetch_token_by_address(&self, address: &Felt) -> Result<Price, Error> {
@@ -136,6 +143,64 @@ mod tests {
     use starknet::core::types::Felt;
 
     use crate::avnu::{AVNUPriceClientConfiguration, AVNUPriceOracle};
+
+    #[tokio::test]
+    async fn failed_price_does_not_cache_speculative_decimals() {
+        check_price_retry(Token::ETH_ADDRESS).await;
+    }
+
+    #[tokio::test]
+    async fn cold_strk_fetch_reads_decimals_even_while_price_is_pending() {
+        check_price_retry(Token::STRK_ADDRESS).await;
+    }
+
+    async fn check_price_retry(token: Felt) {
+        use serde_json::json;
+        use wiremock::matchers::{body_json, path};
+        use wiremock::{Mock, MockServer, Request, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        let oracle = AVNUPriceOracle::new(&AVNUPriceClientConfiguration {
+            endpoint: server.uri(),
+            api_key: "test".into(),
+            starknet: paymaster_starknet::Configuration {
+                endpoint: server.uri(),
+                timeout: 3,
+                chain_id: ChainID::Sepolia,
+                fallbacks: vec![],
+                max_l2_gas_amount: paymaster_starknet::default_max_l2_gas_amount(),
+            },
+        });
+        let price = ResponseTemplate::new(200).set_body_json(json!([{"usdPrice": 1.0}]));
+        if token != Token::STRK_ADDRESS {
+            Mock::given(body_json(json!({"tokens": [Token::STRK_ADDRESS.to_hex_string()]})))
+                .respond_with(price.clone())
+                .mount(&server)
+                .await;
+        }
+        let decimals = |value: &'static str| {
+            Mock::given(path("/"))
+                .respond_with(move |req: &Request| {
+                    let id = req.body_json::<serde_json::Value>().unwrap()["id"].clone();
+                    ResponseTemplate::new(200).set_body_json(json!({"jsonrpc":"2.0", "id":id, "result":[value]}))
+                })
+                .expect(1)
+        };
+        // Let the first decimals read complete before the price fails.
+        decimals("0x6").up_to_n_times(1).mount(&server).await;
+        Mock::given(body_json(json!({"tokens": [token.to_hex_string()]})))
+            .respond_with(ResponseTemplate::new(503).set_delay(std::time::Duration::from_millis(100)))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        assert!(oracle.fetch_token(&token).await.is_err());
+
+        decimals("0x12").mount(&server).await;
+        Mock::given(path("/v1/tokens/prices")).respond_with(price).mount(&server).await;
+        assert_eq!(oracle.fetch_token(&token).await.unwrap().decimals, 18);
+        // A successful lookup should be cached, so the RPC mock expects just one retry.
+        assert_eq!(oracle.fetch_token(&token).await.unwrap().decimals, 18);
+    }
 
     #[ignore] // Require API key
     #[tokio::test]

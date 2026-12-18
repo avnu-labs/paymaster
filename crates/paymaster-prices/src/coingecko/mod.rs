@@ -112,8 +112,10 @@ impl CoingeckoPriceClient {
             return Err(Error::InvalidPrice(*token));
         }
 
-        let token_price = self.fetch_token_by_address(token).await?;
-        let decimals = self.resolver.resolve_decimals(token).await?;
+        let (token_price, decimals) = self
+            .resolver
+            .resolve_with_price(token, self.fetch_token_by_address(token))
+            .await?;
 
         Ok(TokenPrice {
             address: *token,
