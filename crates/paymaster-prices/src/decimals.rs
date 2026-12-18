@@ -2,7 +2,6 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::sync::Arc;
 
-use paymaster_common::concurrency::try_join_ordered;
 use paymaster_starknet::math::felt_to_u128;
 use paymaster_starknet::{Client, Configuration};
 use starknet::core::types::{Felt, FunctionCall};
@@ -33,9 +32,12 @@ impl DecimalsResolver {
             return Ok((price.await?, decimals));
         }
 
-        // Decimals have no TTL. Only commit the speculative read once pricing succeeds.
-        let (price, decimals) = try_join_ordered(price, self.resolve_from_starknet(token)).await?;
-        let decimals = *self.cache.write().await.entry(*token).or_insert(decimals);
+        // Only a price error can short-circuit. Another request may cache decimals while pricing is pending.
+        let (price, read) = tokio::try_join!(biased; price, async { Ok(self.resolve_from_starknet(token).await) })?;
+        let decimals = match read {
+            Ok(value) => *self.cache.write().await.entry(*token).or_insert(value),
+            Err(error) => self.cache.read().await.get(token).copied().ok_or(error)?,
+        };
         Ok((price, decimals))
     }
 
@@ -72,25 +74,52 @@ mod tests {
 
     #[tokio::test]
     async fn slow_price_cannot_overwrite_decimals_cached_by_another_request() {
-        let server = MockServer::start().await;
-        let resolver = DecimalsResolver::new(&Configuration {
+        check_concurrent_lookup(json!(["0x6"])).await;
+    }
+
+    #[tokio::test]
+    async fn failed_decimals_read_uses_value_cached_while_price_was_pending() {
+        check_concurrent_lookup(json!([])).await;
+    }
+
+    fn resolver(server: &MockServer) -> DecimalsResolver {
+        DecimalsResolver::new(&Configuration {
             chain_id: ChainID::Sepolia,
             endpoint: server.uri(),
             timeout: 3,
             fallbacks: vec![],
             max_l2_gas_amount: paymaster_starknet::default_max_l2_gas_amount(),
-        });
+        })
+    }
+
+    #[tokio::test]
+    async fn failed_decimals_read_without_cached_value_preserves_error() {
+        let server = MockServer::start().await;
+        let resolver = resolver(&server);
+        let token = Token::ETH_ADDRESS;
+        Mock::given(path("/"))
+            .respond_with(ResponseTemplate::new(503))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let result = resolver.resolve_with_price(&token, ready(Ok(()))).await;
+        assert!(matches!(result, Err(crate::Error::InvalidDecimals(address)) if address == token));
+    }
+
+    async fn check_concurrent_lookup(first_result: serde_json::Value) {
+        let server = MockServer::start().await;
+        let resolver = resolver(&server);
         let token = Token::ETH_ADDRESS;
         let first_read = Arc::new(Notify::new());
-        for value in ["0x6", "0x12"] {
+        for (index, result) in [first_result, json!(["0x12"])].into_iter().enumerate() {
             let first_read = first_read.clone();
             Mock::given(path("/"))
                 .respond_with(move |req: &Request| {
                     let id = req.body_json::<serde_json::Value>().unwrap()["id"].clone();
-                    if value == "0x6" {
+                    if index == 0 {
                         first_read.notify_one();
                     }
-                    ResponseTemplate::new(200).set_body_json(json!({"jsonrpc":"2.0", "id":id, "result":[value]}))
+                    ResponseTemplate::new(200).set_body_json(json!({"jsonrpc":"2.0", "id":id, "result":result}))
                 })
                 .up_to_n_times(1)
                 .expect(1)
