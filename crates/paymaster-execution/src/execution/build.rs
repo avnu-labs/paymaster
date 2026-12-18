@@ -32,25 +32,15 @@ pub enum TransactionParameters {
 impl TransactionParameters {
     /// Newly deployed accounts have no on-chain version yet. Inspect their class instead.
     async fn resolve_version(&self, client: &Client) -> Result<PaymasterVersion, Error> {
+        let user = self.user_address();
         match self {
-            Self::Deploy { deployment } => {
+            Self::Deploy { deployment } | Self::DeployAndInvoke { deployment, .. } if deployment.address == user => {
                 client
                     .starknet
                     .resolve_paymaster_version_from_class(deployment.resolve_class_hash()?)
                     .await
             },
-            Self::DeployAndInvoke { deployment, invoke } if deployment.address == invoke.user_address => {
-                client
-                    .starknet
-                    .resolve_paymaster_version_from_class(deployment.resolve_class_hash()?)
-                    .await
-            },
-            Self::Invoke { invoke } | Self::DeployAndInvoke { invoke, .. } => {
-                client
-                    .starknet
-                    .resolve_paymaster_version_from_account(invoke.user_address)
-                    .await
-            },
+            _ => client.starknet.resolve_paymaster_version_from_account(user).await,
         }
     }
 
@@ -78,6 +68,19 @@ impl TransactionParameters {
 pub struct InvokeParameters {
     pub user_address: Felt,
     pub calls: Calls,
+}
+
+pub(super) struct SimulationParameters {
+    pub sender: Felt,
+    pub nonce: Felt,
+    pub tip: u64,
+}
+
+impl SimulationParameters {
+    async fn fetch(client: &Client, sender: Felt, priority: crate::TipPriority) -> Result<Self, Error> {
+        let (nonce, tip) = try_join_ordered(async { client.starknet.fetch_nonce(sender).await.map_err(Error::from) }, client.get_tip(priority)).await?;
+        Ok(Self { sender, nonce, tip })
+    }
 }
 
 impl Transaction {
@@ -188,22 +191,16 @@ impl Transaction {
 
     // Convert the transaction into a Starknet transaction type to perform the estimate
     async fn build_transactions(&self, client: &Client) -> Result<Vec<BroadcastedTransaction>, Error> {
-        let estimate_account = client.estimate_account.address();
-        let nonce_and_tip = |address| {
-            try_join_ordered(
-                async move { client.starknet.fetch_nonce(address).await.map_err(Error::from) },
-                client.get_tip(self.parameters.tip()),
-            )
-        };
-
+        let priority = self.parameters.tip();
         match &self.transaction {
             TransactionParameters::Invoke { invoke } => {
-                let (nonce, tip) = nonce_and_tip(invoke.user_address).await?;
-                Ok(vec![self.build_invoke(invoke.user_address, nonce, tip)])
+                let params = SimulationParameters::fetch(client, invoke.user_address, priority).await?;
+                Ok(vec![self.build_invoke(params)])
             },
             TransactionParameters::Deploy { deployment } | TransactionParameters::DeployAndInvoke { deployment, .. } => {
                 let sender = self.transaction.user_address();
-                let ((nonce, tip), invoke_nonce) = try_join_ordered(nonce_and_tip(estimate_account), async {
+                let deploy_params = SimulationParameters::fetch(client, client.estimate_account.address(), priority);
+                let (params, invoke_nonce) = try_join_ordered(deploy_params, async {
                     if sender == deployment.address {
                         // The account only exists after the first transaction in the simulation.
                         Ok(Felt::ZERO)
@@ -213,24 +210,31 @@ impl Transaction {
                 })
                 .await?;
 
-                let deploy = deployment.build_transaction(estimate_account, nonce, tip);
+                let deploy = deployment.build_transaction(&params);
                 if matches!(self.transaction, TransactionParameters::Deploy { .. }) && self.parameters.fee_mode().is_sponsored() {
                     Ok(vec![deploy])
                 } else {
-                    Ok(vec![deploy, self.build_invoke(sender, invoke_nonce, tip)])
+                    Ok(vec![
+                        deploy,
+                        self.build_invoke(SimulationParameters {
+                            sender,
+                            nonce: invoke_nonce,
+                            tip: params.tip,
+                        }),
+                    ])
                 }
             },
         }
     }
 
-    fn build_invoke(&self, sender: Felt, nonce: Felt, tip: u64) -> BroadcastedTransaction {
+    fn build_invoke(&self, params: SimulationParameters) -> BroadcastedTransaction {
         let calls = if self.parameters.fee_mode().is_sponsored() {
             self.build_sponsored_calls()
         } else {
             self.build_unsponsored_calls()
         };
 
-        calls.as_transaction(sender, nonce, tip)
+        calls.as_transaction(params.sender, params.nonce, params.tip)
     }
 
     // Build the call for a sponsored transaction which means that we don't include the gas token transfer
@@ -479,6 +483,84 @@ mod tests {
     use crate::testing::transaction::an_eth_transfer;
     use crate::testing::{StarknetTestEnvironment, TestEnvironment};
 
+    fn rpc_configuration(address: std::net::SocketAddr) -> crate::Configuration {
+        TestEnvironment::configuration_for(paymaster_starknet::Configuration {
+            chain_id: paymaster_starknet::ChainID::Sepolia,
+            endpoint: format!("http://{address}"),
+            timeout: 3,
+            fallbacks: vec![],
+            max_l2_gas_amount: paymaster_starknet::default_max_l2_gas_amount(),
+        })
+    }
+
+    #[tokio::test]
+    async fn estimate_and_resolve_version_overlaps_simulation_and_interface_checks() {
+        use jsonrpsee::server::ServerBuilder;
+        use jsonrpsee::RpcModule;
+        use serde_json::json;
+        use tokio::sync::Barrier;
+
+        let server = ServerBuilder::default().build("127.0.0.1:0").await.unwrap();
+        let configuration = rpc_configuration(server.local_addr().unwrap());
+        // Both interface checks and the fee simulation must start before any can finish.
+        let mut rpc = RpcModule::new(Barrier::new(3));
+        rpc.register_method("starknet_getNonce", |_, _, _| "0x1").unwrap();
+        rpc.register_async_method("starknet_call", |params, barrier, _| async move {
+            let call = params.parse::<serde_json::Value>().unwrap();
+            if call["request"]["entry_point_selector"] == selector!("supports_interface").to_hex_string() {
+                barrier.wait().await;
+                json!(["0x1"])
+            } else {
+                json!([])
+            }
+        })
+        .unwrap();
+        rpc.register_async_method("starknet_estimateFee", |_, barrier, _| async move {
+            barrier.wait().await;
+            json!([{
+                "l1_gas_consumed":"0x0", "l1_gas_price":"0x1",
+                "l1_data_gas_consumed":"0x0", "l1_data_gas_price":"0x1",
+                "l2_gas_consumed":"0x64", "l2_gas_price":"0x1", "overall_fee":"0x64", "unit":"FRI"
+            }])
+        })
+        .unwrap();
+        rpc.register_method("starknet_getBlockWithTxs", |_, _, _| {
+            let gas = json!({"price_in_fri":"0x1", "price_in_wei":"0x1"});
+            json!({
+                "block_number":1, "transactions":[], "timestamp":1, "sequencer_address":"0x1",
+                "l1_gas_price":gas, "l2_gas_price":gas, "l1_data_gas_price":gas,
+                "l1_da_mode":"BLOB", "starknet_version":"0.14.0"
+            })
+        })
+        .unwrap();
+        let _server = server.start(rpc);
+        let user = StarknetTestEnvironment::ACCOUNT_2.address;
+        let transaction = Transaction {
+            forwarder: StarknetTestEnvironment::FORWARDER,
+            transaction: TransactionParameters::Invoke {
+                invoke: InvokeParameters {
+                    user_address: user,
+                    calls: Calls::new(vec![an_eth_transfer(user, Felt::ONE)]),
+                },
+            },
+            parameters: ExecutionParameters::V1 {
+                fee_mode: FeeMode::Default {
+                    gas_token: StarknetTestEnvironment::ETH,
+                    tip: TipPriority::Custom(42),
+                },
+                time_bounds: None,
+            },
+        };
+        let result = transaction
+            .estimate_and_resolve_version(&crate::Client::new(&configuration))
+            .await
+            .unwrap();
+        assert_eq!(result.version, PaymasterVersion::V2);
+        assert_eq!(result.fee_estimate.estimated_fee_in_strk, Felt::from(100));
+        assert_eq!(result.fee_estimate.suggested_max_fee_in_gas_token, Felt::from(300));
+        assert_eq!(result.build_calls().len(), 2);
+    }
+
     #[tokio::test]
     async fn deploy_and_invoke_reads_both_nonces_concurrently() {
         use jsonrpsee::server::ServerBuilder;
@@ -487,13 +569,7 @@ mod tests {
         use tokio::sync::Barrier;
 
         let server = ServerBuilder::default().build("127.0.0.1:0").await.unwrap();
-        let configuration = TestEnvironment::configuration_for(paymaster_starknet::Configuration {
-            chain_id: paymaster_starknet::ChainID::Sepolia,
-            endpoint: format!("http://{}", server.local_addr().unwrap()),
-            timeout: 3,
-            fallbacks: vec![],
-            max_l2_gas_amount: paymaster_starknet::default_max_l2_gas_amount(),
-        });
+        let configuration = rpc_configuration(server.local_addr().unwrap());
         let mut rpc = RpcModule::new(Barrier::new(2));
         rpc.register_async_method("starknet_getNonce", |params, barrier, _| async move {
             // Neither request can complete if the two reads are serialized.

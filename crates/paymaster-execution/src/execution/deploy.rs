@@ -10,6 +10,7 @@ use starknet::core::types::{
 };
 use starknet::macros::selector;
 
+use super::build::SimulationParameters;
 use crate::Error;
 
 /// Deployment parameters required to deploy a contract
@@ -39,13 +40,13 @@ pub struct DeploymentParameters {
 
 impl DeploymentParameters {
     /// Convert the deployment parameters to a starknet transaction
-    pub(crate) fn build_transaction(&self, estimate_account: Felt, estimate_account_nonce: Felt, tip: u64) -> BroadcastedTransaction {
+    pub(super) fn build_transaction(&self, params: &SimulationParameters) -> BroadcastedTransaction {
         BroadcastedTransaction::Invoke(BroadcastedInvokeTransaction {
             broadcasted_invoke_txn_v3: BroadcastedInvokeTransactionV3 {
-                sender_address: estimate_account,
+                sender_address: params.sender,
                 calldata: CalldataBuilder::new().encode(&vec![self.as_call()]).build(),
                 signature: vec![],
-                nonce: estimate_account_nonce,
+                nonce: params.nonce,
                 resource_bounds: ResourceBoundsMapping {
                     l1_gas: ResourceBounds {
                         max_amount: 0,
@@ -60,7 +61,7 @@ impl DeploymentParameters {
                         max_price_per_unit: 0,
                     },
                 },
-                tip,
+                tip: params.tip,
                 paymaster_data: vec![],
                 account_deployment_data: vec![],
                 nonce_data_availability_mode: DataAvailabilityMode::L1,
