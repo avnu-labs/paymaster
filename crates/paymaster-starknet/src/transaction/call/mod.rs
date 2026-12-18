@@ -271,11 +271,23 @@ fn is_refusal(error: &ProviderError) -> bool {
 #[cfg(test)]
 mod tests {
     use starknet::core::types::{ContractErrorData, ContractExecutionError, Felt, StarknetError};
-    use starknet::providers::jsonrpc::{HttpTransport, HttpTransportError, JsonRpcClientError};
+    use starknet::providers::jsonrpc::{HttpTransport, HttpTransportError, JsonRpcClientError, JsonRpcError};
     use starknet::providers::{JsonRpcClient, Provider, ProviderError, Url};
 
     use super::is_refusal;
     use crate::client::NoAvailableEndpoint;
+
+    #[test]
+    fn invalid_proof_rpc_error_is_a_refusal() {
+        let rpc_error = JsonRpcError {
+            code: 69,
+            message: "Invalid proof".into(),
+            data: None,
+        };
+        let error = StarknetError::try_from(&rpc_error).unwrap();
+        assert!(matches!(error, StarknetError::InvalidProof));
+        assert!(is_refusal(&ProviderError::StarknetError(error)));
+    }
 
     #[tokio::test]
     async fn refusals_are_recognized() {
