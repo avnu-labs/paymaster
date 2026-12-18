@@ -32,8 +32,21 @@ impl DecimalsResolver {
             return Ok((price.await?, decimals));
         }
 
-        // Only a price error can short-circuit. Another request may cache decimals while pricing is pending.
-        let (price, read) = tokio::try_join!(biased; price, async { Ok(self.resolve_from_starknet(token).await) })?;
+        let read = self.resolve_from_starknet(token);
+        tokio::pin!(price, read);
+        let (price, read) = tokio::select! {
+            biased;
+            result = &mut price => {
+                let price = result?;
+                // Another lookup may have filled the cache while pricing was pending.
+                if let Some(decimals) = self.cache.read().await.get(token).copied() {
+                    return Ok((price, decimals));
+                }
+                (price, read.await)
+            },
+            result = &mut read => (price.await?, result),
+        };
+
         let decimals = match read {
             Ok(value) => *self.cache.write().await.entry(*token).or_insert(value),
             Err(error) => self.cache.read().await.get(token).copied().ok_or(error)?,
@@ -74,12 +87,21 @@ mod tests {
 
     #[tokio::test]
     async fn slow_price_cannot_overwrite_decimals_cached_by_another_request() {
-        check_concurrent_lookup(json!(["0x6"])).await;
+        check_concurrent_lookup(json!(["0x6"]), Duration::ZERO).await;
     }
 
     #[tokio::test]
     async fn failed_decimals_read_uses_value_cached_while_price_was_pending() {
-        check_concurrent_lookup(json!([])).await;
+        check_concurrent_lookup(json!([]), Duration::ZERO).await;
+    }
+
+    #[tokio::test]
+    async fn price_ready_uses_cached_decimals_without_waiting_for_pending_rpc() {
+        // Keep the first response pending beyond the deadline, even after the second lookup succeeds.
+        let lookup = check_concurrent_lookup(json!(["0x6"]), Duration::from_secs(10));
+        tokio::time::timeout(Duration::from_secs(2), lookup)
+            .await
+            .expect("a cached value should make the outstanding decimals RPC unnecessary");
     }
 
     fn resolver(server: &MockServer) -> DecimalsResolver {
@@ -106,7 +128,7 @@ mod tests {
         assert!(matches!(result, Err(crate::Error::InvalidDecimals(address)) if address == token));
     }
 
-    async fn check_concurrent_lookup(first_result: serde_json::Value) {
+    async fn check_concurrent_lookup(first_result: serde_json::Value, first_delay: Duration) {
         let server = MockServer::start().await;
         let resolver = resolver(&server);
         let token = Token::ETH_ADDRESS;
@@ -116,10 +138,13 @@ mod tests {
             Mock::given(path("/"))
                 .respond_with(move |req: &Request| {
                     let id = req.body_json::<serde_json::Value>().unwrap()["id"].clone();
+                    let response = ResponseTemplate::new(200).set_body_json(json!({"jsonrpc":"2.0", "id":id, "result":result}));
                     if index == 0 {
                         first_read.notify_one();
+                        response.set_delay(first_delay)
+                    } else {
+                        response
                     }
-                    ResponseTemplate::new(200).set_body_json(json!({"jsonrpc":"2.0", "id":id, "result":result}))
                 })
                 .up_to_n_times(1)
                 .expect(1)
