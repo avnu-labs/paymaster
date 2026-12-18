@@ -18,6 +18,7 @@ mod starknet;
 
 use diagnostics::DiagnosticClient;
 pub use error::Error;
+use paymaster_common::concurrency::try_join_ordered;
 use paymaster_common::{measure_duration, metric};
 use paymaster_prices::{Client as PriceClient, PriceConfiguration};
 use paymaster_relayer::{LockedRelayer, RelayerManager, RelayerManagerConfiguration, RelayersConfiguration};
@@ -219,9 +220,7 @@ impl Client {
     /// Compute the fee in strk given [`base_estimate`] which corresponds to the original estimate in strk on top of
     /// which we add the approximate overhead induced by the [`user`] account type.
     async fn compute_fee_with_overhead_in_strk(&self, user: ContractAddress, base_estimate: Felt) -> Result<Felt, Error> {
-        let gas_price = self.starknet.fetch_block_gas_price().await?;
-
-        let overhead = self.starknet.resolve_gas_overhead(user).await?;
+        let (gas_price, overhead) = try_join_ordered(self.starknet.fetch_block_gas_price(), self.starknet.resolve_gas_overhead(user)).await?;
         let overhead_estimate = gas_price * overhead;
 
         Ok(self.compute_fee_in_strk(base_estimate) + overhead_estimate)

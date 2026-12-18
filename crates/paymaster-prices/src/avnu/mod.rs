@@ -1,6 +1,7 @@
 use std::time::Duration;
 
 use paymaster_common::cache::ExpirableCache;
+use paymaster_common::concurrency::try_join_ordered;
 use paymaster_starknet::constants::Token;
 use paymaster_starknet::math::normalize_felt;
 use paymaster_starknet::Configuration as StarknetConfiguration;
@@ -76,8 +77,7 @@ impl AVNUPriceOracle {
             return Err(Error::InvalidPrice(*address));
         }
 
-        let token_price = self.fetch_token_by_address(address).await?;
-        let decimals = self.resolver.resolve_decimals(address).await?;
+        let (token_price, decimals) = try_join_ordered(self.fetch_token_by_address(address), self.resolver.resolve_decimals(address)).await?;
 
         Ok(TokenPrice {
             address: *address,

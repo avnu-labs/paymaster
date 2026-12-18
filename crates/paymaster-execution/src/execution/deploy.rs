@@ -1,16 +1,16 @@
+use std::hash::{DefaultHasher, Hash, Hasher};
+
 use paymaster_starknet::constants::{ClassHash, Contract};
 use paymaster_starknet::transaction::CalldataBuilder;
 use serde::{Deserialize, Serialize};
 use serde_with::serde_as;
-use starknet::accounts::Account;
 use starknet::core::serde::unsigned_field_element::UfeHex;
 use starknet::core::types::{
     BroadcastedInvokeTransaction, BroadcastedInvokeTransactionV3, BroadcastedTransaction, Call, DataAvailabilityMode, Felt, ResourceBounds, ResourceBoundsMapping,
 };
 use starknet::macros::selector;
-use std::hash::{DefaultHasher, Hash, Hasher};
 
-use crate::{Client, Error, TipPriority};
+use crate::Error;
 
 /// Deployment parameters required to deploy a contract
 #[serde_as]
@@ -39,12 +39,8 @@ pub struct DeploymentParameters {
 
 impl DeploymentParameters {
     /// Convert the deployment parameters to a starknet transaction
-    pub(crate) async fn build_transaction(&self, client: &Client, tip: TipPriority) -> Result<BroadcastedTransaction, Error> {
-        let estimate_account = client.estimate_account.address();
-        let estimate_account_nonce = client.starknet.fetch_nonce(estimate_account).await?;
-        let tip = client.get_tip(tip).await?;
-
-        Ok(BroadcastedTransaction::Invoke(BroadcastedInvokeTransaction {
+    pub(crate) fn build_transaction(&self, estimate_account: Felt, estimate_account_nonce: Felt, tip: u64) -> BroadcastedTransaction {
+        BroadcastedTransaction::Invoke(BroadcastedInvokeTransaction {
             broadcasted_invoke_txn_v3: BroadcastedInvokeTransactionV3 {
                 sender_address: estimate_account,
                 calldata: CalldataBuilder::new().encode(&vec![self.as_call()]).build(),
@@ -73,7 +69,7 @@ impl DeploymentParameters {
                 is_query: true,
             },
             proof: None,
-        }))
+        })
     }
 
     pub fn resolve_class_hash(&self) -> Result<Felt, Error> {

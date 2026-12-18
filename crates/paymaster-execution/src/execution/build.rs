@@ -1,10 +1,11 @@
+use paymaster_common::concurrency::try_join_ordered;
 use paymaster_prices::math::convert_strk_to_token;
 use paymaster_prices::TokenPrice;
 use paymaster_starknet::constants::Token;
 use paymaster_starknet::transaction::{Calls, ExecuteFromOutsideMessage, ExecuteFromOutsideParameters, PaymasterVersion, TokenTransfer};
 use paymaster_starknet::{ChainID, ContractAddress};
+use starknet::accounts::Account;
 use starknet::core::types::{BroadcastedTransaction, Felt, TypedData};
-use starknet::macros::felt;
 use uuid::Uuid;
 
 use crate::diagnostics::DiagnosticClient;
@@ -29,6 +30,30 @@ pub enum TransactionParameters {
 }
 
 impl TransactionParameters {
+    /// Newly deployed accounts have no on-chain version yet. Inspect their class instead.
+    async fn resolve_version(&self, client: &Client) -> Result<PaymasterVersion, Error> {
+        match self {
+            Self::Deploy { deployment } => {
+                client
+                    .starknet
+                    .resolve_paymaster_version_from_class(deployment.resolve_class_hash()?)
+                    .await
+            },
+            Self::DeployAndInvoke { deployment, invoke } if deployment.address == invoke.user_address => {
+                client
+                    .starknet
+                    .resolve_paymaster_version_from_class(deployment.resolve_class_hash()?)
+                    .await
+            },
+            Self::Invoke { invoke } | Self::DeployAndInvoke { invoke, .. } => {
+                client
+                    .starknet
+                    .resolve_paymaster_version_from_account(invoke.user_address)
+                    .await
+            },
+        }
+    }
+
     /// Returns the calls corresponding to the transaction to be executed. In the case where
     /// the transaction it's a deploy-only, no calls are induced. Otherwise, the calls correspond
     /// to the invoke portion of the transaction.
@@ -66,8 +91,29 @@ impl Transaction {
     pub async fn estimate(self, client: &Client) -> Result<EstimatedTransaction, Error> {
         self.check_parameters_valid()?;
 
-        let transactions = self.build_transactions(client).await?;
-        let token = client.price.fetch_token(self.parameters.gas_token()).await?;
+        let fee = self.estimate_fee(client).await?;
+        Ok(self.with_fee(client, fee))
+    }
+
+    /// Build a signable transaction, resolving the account version during estimation.
+    pub async fn estimate_and_resolve_version(self, client: &Client) -> Result<VersionedTransaction, Error> {
+        self.check_parameters_valid()?;
+        let (fee, version) = try_join_ordered(self.estimate_fee(client), self.transaction.resolve_version(client)).await?;
+        Ok(self.with_fee(client, fee).with_version(version))
+    }
+
+    fn with_fee(self, client: &Client, fee_estimate: FeeEstimate) -> EstimatedTransaction {
+        EstimatedTransaction {
+            chain_id: *client.starknet.chain_id(),
+            forwarder: self.forwarder,
+            transaction: self.transaction,
+            parameters: self.parameters,
+            fee_estimate,
+        }
+    }
+
+    async fn estimate_fee(&self, client: &Client) -> Result<FeeEstimate, Error> {
+        let (transactions, token) = try_join_ordered(self.build_transactions(client), client.price.fetch_token(self.parameters.gas_token())).await?;
 
         let fee_estimate_result = client.starknet.estimate_transactions(&transactions).await;
         let estimated_fee_in_strk: u128 = match fee_estimate_result {
@@ -87,19 +133,12 @@ impl Transaction {
         let suggested_max_fee_in_strk = self.compute_max_fee_in_strk(client, estimated_fee_in_strk).await?;
         let suggested_max_fee_in_gas_token = convert_strk_to_token(&token, suggested_max_fee_in_strk, true)?;
 
-        Ok(EstimatedTransaction {
-            chain_id: *client.starknet.chain_id(),
-            forwarder: self.forwarder,
-            transaction: self.transaction,
-            parameters: self.parameters,
-
-            fee_estimate: FeeEstimate {
-                gas_token_price_in_strk: token.price_in_strk,
-                estimated_fee_in_strk,
-                estimated_fee_in_gas_token,
-                suggested_max_fee_in_strk,
-                suggested_max_fee_in_gas_token,
-            },
+        Ok(FeeEstimate {
+            gas_token_price_in_strk: token.price_in_strk,
+            estimated_fee_in_strk,
+            estimated_fee_in_gas_token,
+            suggested_max_fee_in_strk,
+            suggested_max_fee_in_gas_token,
         })
     }
 
@@ -149,45 +188,39 @@ impl Transaction {
 
     // Convert the transaction into a Starknet transaction type to perform the estimate
     async fn build_transactions(&self, client: &Client) -> Result<Vec<BroadcastedTransaction>, Error> {
-        Ok(match &self.transaction {
-            // A sponsored transaction only has a deployment without any invoke to pay gas token
-            TransactionParameters::Deploy { deployment } if self.parameters.fee_mode().is_sponsored() => {
-                let deploy_tx = deployment.build_transaction(client, self.parameters.fee_mode().tip()).await?;
+        let estimate_account = client.estimate_account.address();
+        let nonce_and_tip = |address| {
+            try_join_ordered(
+                async move { client.starknet.fetch_nonce(address).await.map_err(Error::from) },
+                client.get_tip(self.parameters.tip()),
+            )
+        };
 
-                vec![deploy_tx]
-            },
-            // A non-sponsored deploy transaction also contains a gas token transfer to pay for the gas
-            TransactionParameters::Deploy { deployment } => {
-                let deploy_tx = deployment.build_transaction(client, self.parameters.fee_mode().tip()).await?;
-                let tip = client.get_tip(self.parameters.tip()).await?;
-                let invoke_tx = self.build_invoke(deployment.address, felt!("0x0"), tip);
-
-                vec![deploy_tx, invoke_tx]
-            },
+        match &self.transaction {
             TransactionParameters::Invoke { invoke } => {
-                let nonce = client.starknet.fetch_nonce(invoke.user_address).await?;
-                let tip = client.get_tip(self.parameters.tip()).await?;
-                let invoke_tx = self.build_invoke(invoke.user_address, nonce, tip);
-
-                vec![invoke_tx]
+                let (nonce, tip) = nonce_and_tip(invoke.user_address).await?;
+                Ok(vec![self.build_invoke(invoke.user_address, nonce, tip)])
             },
-            TransactionParameters::DeployAndInvoke { deployment, invoke } if deployment.address == invoke.user_address => {
-                let deploy_tx = deployment.build_transaction(client, self.parameters.fee_mode().tip()).await?;
-                let tip = client.get_tip(self.parameters.tip()).await?;
-                let invoke_tx = self.build_invoke(deployment.address, felt!("0x0"), tip);
+            TransactionParameters::Deploy { deployment } | TransactionParameters::DeployAndInvoke { deployment, .. } => {
+                let sender = self.transaction.user_address();
+                let ((nonce, tip), invoke_nonce) = try_join_ordered(nonce_and_tip(estimate_account), async {
+                    if sender == deployment.address {
+                        // The account only exists after the first transaction in the simulation.
+                        Ok(Felt::ZERO)
+                    } else {
+                        client.starknet.fetch_nonce(sender).await
+                    }
+                })
+                .await?;
 
-                vec![deploy_tx, invoke_tx]
+                let deploy = deployment.build_transaction(estimate_account, nonce, tip);
+                if matches!(self.transaction, TransactionParameters::Deploy { .. }) && self.parameters.fee_mode().is_sponsored() {
+                    Ok(vec![deploy])
+                } else {
+                    Ok(vec![deploy, self.build_invoke(sender, invoke_nonce, tip)])
+                }
             },
-            TransactionParameters::DeployAndInvoke { deployment, invoke } => {
-                let deploy_tx = deployment.build_transaction(client, self.parameters.fee_mode().tip()).await?;
-
-                let nonce = client.starknet.fetch_nonce(invoke.user_address).await?;
-                let tip = client.get_tip(self.parameters.tip()).await?;
-                let invoke_tx = self.build_invoke(invoke.user_address, nonce, tip);
-
-                vec![deploy_tx, invoke_tx]
-            },
-        })
+        }
     }
 
     fn build_invoke(&self, sender: Felt, nonce: Felt, tip: u64) -> BroadcastedTransaction {
@@ -227,34 +260,20 @@ pub struct EstimatedTransaction {
 }
 
 impl EstimatedTransaction {
-    /// Resolve the paymaster version. In the case of a deploy-only or a deploy and invoke where the invoke is executed on the newly deployed
-    /// contract, we use the paymaster version associated with the contract. In the case of an invoke on a existing contract, we resolve the
-    /// version directly on-chain.
-    #[rustfmt::skip]
     pub async fn resolve_version(self, client: &Client) -> Result<VersionedTransaction, Error> {
-        let version = match &self.transaction {
-            TransactionParameters::Deploy { deployment } =>  {
-                client.starknet.resolve_paymaster_version_from_class(deployment.resolve_class_hash()?).await?
-            },
-            TransactionParameters::Invoke { invoke } => {
-                client.starknet.resolve_paymaster_version_from_account(invoke.user_address).await?
-            },
-            TransactionParameters::DeployAndInvoke { deployment, invoke } if deployment.address == invoke.user_address => {
-                client.starknet.resolve_paymaster_version_from_class(deployment.resolve_class_hash()?).await?
-            },
-            TransactionParameters::DeployAndInvoke { invoke, .. } => {
-                client.starknet.resolve_paymaster_version_from_account(invoke.user_address).await?
-            },
-        };
+        let version = self.transaction.resolve_version(client).await?;
+        Ok(self.with_version(version))
+    }
 
-        Ok(VersionedTransaction {
+    fn with_version(self, version: PaymasterVersion) -> VersionedTransaction {
+        VersionedTransaction {
             chain_id: self.chain_id,
             forwarder: self.forwarder,
             version,
             transaction: self.transaction,
             parameters: self.parameters,
             fee_estimate: self.fee_estimate,
-        })
+        }
     }
 }
 
@@ -459,6 +478,80 @@ mod tests {
     use crate::execution::{ExecutionParameters, FeeMode, TipPriority};
     use crate::testing::transaction::an_eth_transfer;
     use crate::testing::{StarknetTestEnvironment, TestEnvironment};
+
+    #[tokio::test]
+    async fn deploy_and_invoke_reads_both_nonces_concurrently() {
+        use jsonrpsee::server::ServerBuilder;
+        use jsonrpsee::RpcModule;
+        use starknet::core::types::BroadcastedTransaction;
+        use tokio::sync::Barrier;
+
+        let server = ServerBuilder::default().build("127.0.0.1:0").await.unwrap();
+        let configuration = TestEnvironment::configuration_for(paymaster_starknet::Configuration {
+            chain_id: paymaster_starknet::ChainID::Sepolia,
+            endpoint: format!("http://{}", server.local_addr().unwrap()),
+            timeout: 3,
+            fallbacks: vec![],
+            max_l2_gas_amount: paymaster_starknet::default_max_l2_gas_amount(),
+        });
+        let mut rpc = RpcModule::new(Barrier::new(2));
+        rpc.register_async_method("starknet_getNonce", |params, barrier, _| async move {
+            // Neither request can complete if the two reads are serialized.
+            let address = params
+                .parse::<starknet::core::types::requests::GetNonceRequest>()
+                .unwrap()
+                .contract_address;
+            barrier.wait().await;
+            if address == StarknetTestEnvironment::ACCOUNT_1.address {
+                "0x3"
+            } else {
+                "0x7"
+            }
+        })
+        .unwrap();
+        let _server = server.start(rpc);
+        let user = StarknetTestEnvironment::ACCOUNT_2.address;
+        let transaction = Transaction {
+            forwarder: StarknetTestEnvironment::FORWARDER,
+            transaction: TransactionParameters::DeployAndInvoke {
+                deployment: DeploymentParameters {
+                    version: 2,
+                    address: Felt::ONE,
+                    class_hash: Felt::ONE,
+                    unique: Felt::ZERO,
+                    salt: Felt::ZERO,
+                    calldata: vec![],
+                    sigdata: None,
+                },
+                invoke: InvokeParameters {
+                    user_address: user,
+                    calls: Calls::new(vec![an_eth_transfer(user, Felt::ONE)]),
+                },
+            },
+            parameters: ExecutionParameters::V1 {
+                fee_mode: FeeMode::Default {
+                    gas_token: StarknetTestEnvironment::ETH,
+                    tip: TipPriority::Custom(42),
+                },
+                time_bounds: None,
+            },
+        };
+
+        let transactions = transaction
+            .build_transactions(&crate::Client::new(&configuration))
+            .await
+            .unwrap();
+        let [BroadcastedTransaction::Invoke(deploy), BroadcastedTransaction::Invoke(invoke)] = transactions.as_slice() else {
+            panic!("expected deployment followed by invocation");
+        };
+        let deploy = &deploy.broadcasted_invoke_txn_v3;
+        let invoke = &invoke.broadcasted_invoke_txn_v3;
+        assert_eq!(
+            (deploy.sender_address, deploy.nonce, deploy.tip),
+            (configuration.estimate_account.address, Felt::from(3), 42)
+        );
+        assert_eq!((invoke.sender_address, invoke.nonce, invoke.tip), (user, Felt::from(7), 42));
+    }
 
     // TODO: enable when we can fix starknet image
     #[ignore]

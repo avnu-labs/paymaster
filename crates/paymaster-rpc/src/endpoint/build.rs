@@ -328,8 +328,7 @@ async fn build_transaction(ctx: &Context, request: BuildTransactionRequest) -> R
         parameters: request.parameters.into(),
     };
 
-    let estimated_transaction = transaction.estimate(&ctx.execution).await?;
-    let versioned_transaction = estimated_transaction.resolve_version(&ctx.execution).await?;
+    let versioned_transaction = transaction.estimate_and_resolve_version(&ctx.execution).await?;
 
     let typed_data = versioned_transaction.to_execute_from_outside().to_typed_data()?;
     let parameters = versioned_transaction.parameters.into();

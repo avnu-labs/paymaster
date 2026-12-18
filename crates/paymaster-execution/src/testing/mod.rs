@@ -74,29 +74,32 @@ impl TestEnvironment {
         let starknet = StarknetTestEnvironment::new().await;
 
         Self {
-            configuration: Configuration {
-                starknet: starknet.configuration(),
-                price: paymaster_prices::PriceConfiguration {
-                    principal: PriceOracleConfiguration::mock::<PriceOracle>(),
-                    fallbacks: vec![],
-                },
-                supported_tokens: HashSet::from([Token::usdc(starknet.chain_id()).address]),
-                max_fee_multiplier: 3.0,
-                provider_fee_overhead: 0.1,
+            configuration: Self::configuration_for(starknet.configuration()),
+            starknet,
+        }
+    }
 
-                estimate_account: StarknetTestEnvironment::ACCOUNT_1,
-                gas_tank: StarknetTestEnvironment::ACCOUNT_1,
-
-                relayers: RelayersConfiguration {
-                    private_key: StarknetTestEnvironment::ACCOUNT_2.private_key,
-                    addresses: vec![StarknetTestEnvironment::ACCOUNT_2.address],
-
-                    min_relayer_balance: Felt::ZERO,
-                    lock: LockLayerConfiguration::mock_with_timeout::<CoordinationLayer>(Duration::from_secs(5)),
-                    rebalancing: paymaster_relayer::rebalancing::OptionalRebalancingConfiguration::initialize(None),
-                },
+    pub(crate) fn configuration_for(starknet: paymaster_starknet::Configuration) -> Configuration {
+        Configuration {
+            price: paymaster_prices::PriceConfiguration {
+                principal: PriceOracleConfiguration::mock::<PriceOracle>(),
+                fallbacks: vec![],
             },
+            supported_tokens: HashSet::from([Token::usdc(&starknet.chain_id).address]),
+            max_fee_multiplier: 3.0,
+            provider_fee_overhead: 0.1,
 
+            estimate_account: StarknetTestEnvironment::ACCOUNT_1,
+            gas_tank: StarknetTestEnvironment::ACCOUNT_1,
+
+            relayers: RelayersConfiguration {
+                private_key: StarknetTestEnvironment::ACCOUNT_2.private_key,
+                addresses: vec![StarknetTestEnvironment::ACCOUNT_2.address],
+
+                min_relayer_balance: Felt::ZERO,
+                lock: LockLayerConfiguration::mock_with_timeout::<CoordinationLayer>(Duration::from_secs(5)),
+                rebalancing: paymaster_relayer::rebalancing::OptionalRebalancingConfiguration::initialize(None),
+            },
             starknet,
         }
     }
