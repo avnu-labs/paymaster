@@ -1,9 +1,9 @@
 use std::collections::HashSet;
 use std::time::{Duration, Instant};
 
-use deadpool_redis::redis::{pipe, AsyncCommands, ExistenceCheck, RedisWrite, SetExpiry, SetOptions, ToRedisArgs};
+use deadpool_redis::redis::{pipe, AsyncCommands, ExistenceCheck, RedisWrite, SetExpiry, SetOptions, ToRedisArgs, ToSingleRedisArg};
 use deadpool_redis::Connection;
-use futures::StreamExt;
+use futures::TryStreamExt;
 use starknet::core::types::Felt;
 
 use crate::lock::{Error, RelayerLock};
@@ -12,6 +12,8 @@ enum LockKey {
     All,
     Address(Felt),
 }
+
+impl ToSingleRedisArg for LockKey {}
 
 impl ToRedisArgs for LockKey {
     fn write_redis_args<W>(&self, out: &mut W)
@@ -26,6 +28,8 @@ impl ToRedisArgs for LockKey {
 }
 
 struct CacheKey(Felt);
+
+impl ToSingleRedisArg for CacheKey {}
 
 impl ToRedisArgs for CacheKey {
     fn write_redis_args<W>(&self, out: &mut W)
@@ -66,7 +70,7 @@ impl Into<RelayerLock> for RedisRelayerLock {
 
 impl RedisRelayerLock {
     pub async fn list_locked(redis: &mut Connection) -> Result<HashSet<Felt>, Error> {
-        let keys: HashSet<String> = redis.scan_match(LockKey::All).await?.collect().await;
+        let keys: HashSet<String> = redis.scan_match(LockKey::All).await?.try_collect().await?;
 
         let addresses = keys
             .iter()
@@ -87,16 +91,14 @@ impl RedisRelayerLock {
             .conditional_set(ExistenceCheck::NX)
             .with_expiration(SetExpiry::EX(expiry));
 
-        if !redis.set_options(lock_key, Vec::<u8>::new(), options).await? {
+        let result: Option<String> = redis.set_options(lock_key, Vec::<u8>::new(), options).await?;
+        if result.is_none() {
             return Err(Error::AlreadyLocked);
         }
 
         let cache_key = CacheKey(relayer);
-        let nonce: Option<Felt> = redis
-            .get(cache_key)
-            .await
-            .map(|x: Vec<u8>| serde_json::from_slice(&x).ok())?
-            .unwrap_or(None);
+        let cached: Option<Vec<u8>> = redis.get(cache_key).await?;
+        let nonce = cached.and_then(|bytes| serde_json::from_slice(&bytes).ok()).flatten();
 
         Ok(Self {
             expiry: Instant::now() + Duration::from_secs(expiry),
@@ -105,16 +107,14 @@ impl RedisRelayerLock {
         })
     }
 
-    // TODO: update redis dep
-    #[allow(dependency_on_unit_never_type_fallback)]
     pub async fn unlock(self, redis: &mut Connection) -> Result<(), Error> {
         let cache_key = CacheKey(self.address);
         if let Ok(value) = serde_json::to_vec(&self.nonce) {
-            redis.set_ex(cache_key, value, 60).await?;
+            let () = redis.set_ex(cache_key, value, 60).await?;
         }
 
         let lock_key = LockKey::Address(self.address);
-        redis.del(lock_key).await?;
+        let _: usize = redis.del(lock_key).await?;
 
         Ok(())
     }
@@ -137,41 +137,18 @@ impl RedisRelayerLock {
 mod tests {
     use std::time::Duration;
 
-    use deadpool_redis::{Config, Pool, Runtime};
     use paymaster_common::concurrency::ConcurrentExecutor;
     use paymaster_common::task;
     use starknet::core::types::Felt;
     use starknet::macros::felt;
-    use testcontainers::core::{IntoContainerPort, WaitFor};
-    use testcontainers::runners::AsyncRunner;
-    use testcontainers::{ContainerAsync, GenericImage};
     use tokio::time;
 
     use crate::lock::shared::lock::RedisRelayerLock;
-
-    type RedisContainer = ContainerAsync<GenericImage>;
-
-    async fn redis_container() -> RedisContainer {
-        GenericImage::new("redis", "7")
-            .with_exposed_port(6379.tcp())
-            .with_wait_for(WaitFor::message_on_stdout("Ready to accept connections"))
-            .start()
-            .await
-            .unwrap()
-    }
-
-    async fn redis_pool(container: &RedisContainer) -> Pool {
-        let port = container.get_host_port_ipv4(6379).await.unwrap();
-        let redis_url = format!("redis://127.0.0.1:{}", port);
-        let cfg = Config::from_url(redis_url);
-
-        cfg.create_pool(Some(Runtime::Tokio1)).unwrap()
-    }
+    use crate::lock::shared::start_redis;
 
     #[tokio::test]
     async fn list_lock_when_empty() {
-        let container = redis_container().await;
-        let pool = redis_pool(&container).await;
+        let (_container, pool) = start_redis().await;
 
         let mut connection = pool.get().await.unwrap();
 
@@ -181,8 +158,7 @@ mod tests {
 
     #[tokio::test]
     async fn lock_relayer_works_properly() {
-        let container = redis_container().await;
-        let pool = redis_pool(&container).await;
+        let (_container, pool) = start_redis().await;
 
         let mut connection = pool.get().await.unwrap();
 
@@ -197,8 +173,7 @@ mod tests {
 
     #[tokio::test]
     async fn unlock_relayer_works_properly() {
-        let container = redis_container().await;
-        let pool = redis_pool(&container).await;
+        let (_container, pool) = start_redis().await;
 
         let mut connection = pool.get().await.unwrap();
 
@@ -214,8 +189,7 @@ mod tests {
 
     #[tokio::test]
     async fn double_lock_should_fail() {
-        let container = redis_container().await;
-        let pool = redis_pool(&container).await;
+        let (_container, pool) = start_redis().await;
 
         let mut connection = pool.get().await.unwrap();
 
@@ -227,8 +201,7 @@ mod tests {
 
     #[tokio::test]
     async fn release_lock_should_cache_nonce() {
-        let container = redis_container().await;
-        let pool = redis_pool(&container).await;
+        let (_container, pool) = start_redis().await;
 
         let mut connection = pool.get().await.unwrap();
 
@@ -243,8 +216,7 @@ mod tests {
 
     #[tokio::test]
     async fn release_lock_with_expiry_should_cache_invalidated_nonce() {
-        let container = redis_container().await;
-        let pool = redis_pool(&container).await;
+        let (_container, pool) = start_redis().await;
 
         let mut connection = pool.get().await.unwrap();
 
@@ -263,8 +235,7 @@ mod tests {
 
     #[tokio::test]
     async fn lock_with_expiry_works_properly() {
-        let container = redis_container().await;
-        let pool = redis_pool(&container).await;
+        let (_container, pool) = start_redis().await;
 
         let mut connection = pool.get().await.unwrap();
 
@@ -278,8 +249,7 @@ mod tests {
 
     #[tokio::test]
     async fn multiple_concurrent_lock_unlock_works_properly() {
-        let container = redis_container().await;
-        let pool = redis_pool(&container).await;
+        let (_container, pool) = start_redis().await;
 
         let mut executor = ConcurrentExecutor::new(pool.clone(), 8);
         for lock_id in 0..100 {

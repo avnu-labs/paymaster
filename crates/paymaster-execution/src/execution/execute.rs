@@ -595,7 +595,7 @@ mod tests {
     use crate::testing::{StarknetTestEnvironment, TestEnvironment};
     use crate::ExecutableDirectInvokeParameters;
     use paymaster_starknet::transaction::{Calls, TokenTransfer};
-    use rand::Rng;
+    use rand::RngExt;
     use starknet::accounts::{Account, AccountFactory};
     use starknet::core::types::{Call, Felt};
     use starknet::macros::{felt, selector};

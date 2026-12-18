@@ -1,7 +1,8 @@
 use async_trait::async_trait;
 use hyper::http::Extensions;
+use jsonrpsee::core::middleware::RpcServiceBuilder;
 use jsonrpsee::server::middleware::http::ProxyGetRequestLayer;
-use jsonrpsee::server::{RpcServiceBuilder, ServerBuilder, ServerHandle};
+use jsonrpsee::server::{ServerBuilder, ServerConfig, ServerHandle};
 use paymaster_common::service::Error as ServiceError;
 use paymaster_common::{measure_duration, metric};
 use tower::ServiceBuilder;
@@ -62,13 +63,12 @@ impl PaymasterServer {
         let http_middleware = ServiceBuilder::new()
             .layer(CorsLayer::permissive())
             .layer(AuthenticationLayer)
-            .layer(ProxyGetRequestLayer::new("/health", "paymaster_health").unwrap());
+            .layer(ProxyGetRequestLayer::new([("/health", "paymaster_health")]).unwrap());
 
         let rpc_middleware = RpcServiceBuilder::new().layer_fn(PayloadFormatter::new);
 
         let server = ServerBuilder::default()
-            .max_connections(1024)
-            .http_only()
+            .set_config(ServerConfig::builder().max_connections(1024).http_only().build())
             .set_http_middleware(http_middleware)
             .set_rpc_middleware(rpc_middleware)
             .build(url)

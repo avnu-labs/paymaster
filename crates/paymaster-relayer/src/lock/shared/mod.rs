@@ -93,47 +93,54 @@ impl SharedLockLayer {
 }
 
 #[cfg(test)]
+async fn start_redis() -> (testcontainers::ContainerAsync<testcontainers::GenericImage>, Pool) {
+    use std::time::Duration;
+
+    use testcontainers::core::{IntoContainerPort, WaitFor};
+    use testcontainers::runners::AsyncRunner;
+    use tokio::time;
+
+    let container = testcontainers::GenericImage::new("redis", "7")
+        .with_exposed_port(6379.tcp())
+        .with_wait_for(WaitFor::message_on_stdout("Ready to accept connections"))
+        .start()
+        .await
+        .unwrap();
+    let port = container.get_host_port_ipv4(6379).await.unwrap();
+    let pool = Config::from_url(format!("redis://127.0.0.1:{port}"))
+        .create_pool(Some(Runtime::Tokio1))
+        .unwrap();
+
+    // Docker can publish the host port after Redis logs that it is ready.
+    time::timeout(Duration::from_secs(5), async {
+        while pool.get().await.is_err() {
+            time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("Redis did not become reachable through the mapped port");
+    (container, pool)
+}
+
+#[cfg(test)]
 mod tests {
     use std::collections::HashSet;
     use std::sync::Arc;
 
-    use deadpool_redis::{Config, Pool, Runtime};
     use paymaster_common::concurrency::ConcurrentExecutor;
     use paymaster_common::task;
     use paymaster_starknet::ContractAddress;
     use starknet::core::types::Felt;
-    use testcontainers::core::{ContainerPort, WaitFor};
-    use testcontainers::runners::AsyncRunner;
-    use testcontainers::{ContainerAsync, GenericImage};
     use tokio::sync::{Mutex, RwLock};
     use tokio::time;
 
+    use crate::lock::shared::start_redis;
     use crate::lock::shared::SharedLockLayer;
     use crate::lock::Duration;
 
-    type RedisContainer = ContainerAsync<GenericImage>;
-
-    async fn redis_container() -> RedisContainer {
-        GenericImage::new("redis", "7")
-            .with_exposed_port(ContainerPort::Tcp(6379))
-            .with_wait_for(WaitFor::message_on_stdout("Ready to accept connections"))
-            .start()
-            .await
-            .unwrap()
-    }
-
-    async fn redis_pool(container: &RedisContainer) -> Pool {
-        let port = container.get_host_port_ipv4(6379).await.unwrap();
-        let redis_url = format!("redis://127.0.0.1:{}", port);
-        let cfg = Config::from_url(redis_url);
-
-        cfg.create_pool(Some(Runtime::Tokio1)).unwrap()
-    }
-
     #[tokio::test]
     async fn multiple_concurrent_lock_unlock_works_properly() {
-        let container = redis_container().await;
-        let pool = redis_pool(&container).await;
+        let (_container, pool) = start_redis().await;
 
         let layer = SharedLockLayer {
             redis: pool,
@@ -160,8 +167,7 @@ mod tests {
             layer: SharedLockLayer,
         }
 
-        let container = redis_container().await;
-        let pool = redis_pool(&container).await;
+        let (_container, pool) = start_redis().await;
 
         let layer = SharedLockLayer {
             redis: pool,

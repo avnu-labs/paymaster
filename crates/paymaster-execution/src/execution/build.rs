@@ -449,7 +449,7 @@ impl PrivateTransaction {
 #[cfg(test)]
 mod tests {
     use paymaster_starknet::transaction::{Calls, PaymasterVersion, TokenTransfer};
-    use rand::Rng;
+    use rand::RngExt;
     use starknet::accounts::{Account, AccountFactory};
     use starknet::core::types::Felt;
     use starknet::macros::{felt, selector};
